@@ -4,7 +4,7 @@ User repository for database operations on LiteLLM_UserTable.
 
 import asyncio
 import json
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager, contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -79,6 +79,31 @@ ORDER BY p.user_id
 """
 
 _PLACEHOLDER_ROWS_ADAPTER: Final = TypeAdapter(tuple[SCIMPlaceholder, ...])
+
+
+class _UserCreator(Protocol):
+    async def create(self, *, data: Mapping[str, object]) -> "prisma_models.LiteLLM_UserTable": ...
+
+
+class _ScimCreation(NamedTuple):
+    user_id: str
+    task: object
+    claim: Callable[[], AbstractAsyncContextManager[_UserCreator]]
+
+
+_SCIM_CREATION: Final[ContextVar[_ScimCreation | None]] = ContextVar("scim_creation", default=None)
+
+
+@contextmanager
+def scim_user_creation(user_id: str, claim: Callable[[], AbstractAsyncContextManager[_UserCreator]]) -> Generator[None]:
+    """Acquire the username lock at the insert so pre-insert checks need no second connection."""
+    token: Final = _SCIM_CREATION.set(_ScimCreation(user_id, asyncio.current_task(), claim))
+    try:
+        yield
+    finally:
+        _SCIM_CREATION.reset(token)
+
+
 _FREE_SSO_CREATION: Final[ContextVar[tuple[str | None, object] | None]] = ContextVar("free_sso_creation", default=None)
 
 
@@ -378,6 +403,10 @@ class UserRepository(BaseRepository[LiteLLM_UserTable]):
             or scope[1] is not asyncio.current_task()
         ):
             if not allow_existing:
+                scim: Final = _SCIM_CREATION.get()
+                if scim is not None and scim.user_id == data["user_id"] and scim.task is asyncio.current_task():
+                    async with scim.claim() as users:
+                        return await users.create(data=dict(data))
                 return await self.table.create(data=dict(data))
             return await self.table.upsert(
                 where={"user_id": data["user_id"]}, data={"create": dict(data), "update": {}}

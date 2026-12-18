@@ -70,6 +70,8 @@ class LiteLLM_UserScimMetadata(LiteLLMBaseModel):
 
     givenName: str | None = None
     familyName: str | None = None
+    userName: str | None = None
+    userNameKey: str | None = None
 
 
 # SCIM Resource Models

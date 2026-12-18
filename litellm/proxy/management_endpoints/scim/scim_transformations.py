@@ -1,5 +1,5 @@
 from collections.abc import Callable
-from typing import Final, TypeVar
+from typing import Final, Literal, TypeVar
 
 from pydantic import ValidationError
 
@@ -14,6 +14,31 @@ from litellm.repositories.team_repository import TeamRepository
 from litellm.types.proxy.management_endpoints.scim_v2 import *
 
 T = TypeVar("T")
+
+
+def username_fallback() -> Literal["user_id", "user_email"] | None:
+    from litellm.proxy.proxy_server import proxy_config
+
+    match proxy_config.config.get("scim_settings"):
+        case {"fallback_attribute_mapping": {"userName": "user_id"}}:
+            return "user_id"
+        case {"fallback_attribute_mapping": {"userName": "user_email"}}:
+            return "user_email"
+        case {"fallback_attribute_mapping": {"userName": _}}:
+            raise HTTPException(
+                status_code=500,
+                detail="scim_settings.fallback_attribute_mapping.userName must be user_id or user_email",
+            )
+        case _:
+            return None
+
+
+def stored_username(metadata: object) -> str | None:
+    match metadata:
+        case {"scim_metadata": {"userName": str(value)}} if value:
+            return value
+        case _:
+            return None
 
 
 class ScimTransformations:
@@ -67,11 +92,13 @@ class ScimTransformations:
             user, SCIM_ROLES_METADATA_KEY, SCIM_MULTI_VALUED_LIST_ADAPTER.validate_python
         )
 
+        display_name: Final = ScimTransformations._get_scim_user_name(user)
+        username: Final = stored_username(metadata) or (user.user_id if username_fallback() == "user_id" else None)
         return SCIMUser(
             schemas=schemas,
             id=user.user_id,
-            userName=ScimTransformations._get_scim_user_name(user),
-            displayName=ScimTransformations._get_scim_user_name(user),
+            userName=username or display_name,
+            displayName=display_name,
             name=SCIMUserName(
                 familyName=ScimTransformations._get_scim_family_name(user),
                 givenName=ScimTransformations._get_scim_given_name(user),
@@ -119,7 +146,7 @@ class ScimTransformations:
         """
         SCIM requires a display name with length > 0
 
-        We use the same userName and displayName for SCIM users
+        The legacy username fallback is the display name.
         """
         if user.user_email and len(user.user_email) > 0:
             return user.user_email
