@@ -1,5 +1,5 @@
-from collections.abc import Callable
-from typing import Final, Literal, TypeVar
+from collections.abc import Callable, Mapping
+from typing import Final, Literal, TypeAlias, TypeVar
 
 from pydantic import ValidationError
 
@@ -16,18 +16,21 @@ from litellm.types.proxy.management_endpoints.scim_v2 import *
 T = TypeVar("T")
 
 
-def username_fallback() -> Literal["user_id", "user_email"] | None:
+UsernameFallback: TypeAlias = Literal["user_id", "user_email"]
+
+
+def username_fallback() -> UsernameFallback | None:
     from litellm.proxy.proxy_server import proxy_config
 
     match proxy_config.config.get("scim_settings"):
-        case {"fallback_attribute_mapping": {"userName": "user_id"}}:
+        case {"user_name": {"fallback": "user_id"}}:
             return "user_id"
-        case {"fallback_attribute_mapping": {"userName": "user_email"}}:
+        case {"user_name": {"fallback": "user_email"}}:
             return "user_email"
-        case {"fallback_attribute_mapping": {"userName": _}}:
+        case {"user_name": object()}:
             raise HTTPException(
                 status_code=500,
-                detail="scim_settings.fallback_attribute_mapping.userName must be user_id or user_email",
+                detail="scim_settings.user_name.fallback must be user_id or user_email",
             )
         case _:
             return None
@@ -50,6 +53,8 @@ class ScimTransformations:
     @staticmethod
     async def transform_litellm_user_to_scim_user(
         user: LiteLLM_UserTable | NewUserResponse,
+        *,
+        fallback: UsernameFallback | None = None,
     ) -> SCIMUser:
         from litellm.proxy.proxy_server import prisma_client
 
@@ -74,7 +79,7 @@ class ScimTransformations:
         if user.user_email and "@" in user.user_email:
             emails.append(SCIMUserEmail(value=user.user_email, primary=True))
 
-        metadata: Final = user.metadata or {}
+        metadata: Final[Mapping[str, object]] = user.metadata or {}
         scim_active: Final = metadata.get("scim_active")
         active: Final = True if scim_active is None else bool(scim_active)
 
@@ -93,7 +98,11 @@ class ScimTransformations:
         )
 
         display_name: Final = ScimTransformations._get_scim_user_name(user)
-        username: Final = stored_username(metadata) or (user.user_id if username_fallback() == "user_id" else None)
+        username: Final = (
+            stored_username(metadata) or (user.user_id if fallback == "user_id" else None)
+            if fallback is not None
+            else None
+        )
         return SCIMUser(
             schemas=schemas,
             id=user.user_id,

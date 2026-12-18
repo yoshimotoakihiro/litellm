@@ -5,13 +5,13 @@ This is an enterprise feature and requires a premium license.
 """
 
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from contextlib import asynccontextmanager, nullcontext
 from dataclasses import dataclass
 from functools import partial, reduce
 from http import HTTPStatus
 from itertools import chain, groupby
-from types import MappingProxyType
+from types import MappingProxyType, SimpleNamespace
 from typing import TYPE_CHECKING, Annotated, Final, NamedTuple, NoReturn, Protocol, TypeAlias, overload
 
 from fastapi import (
@@ -69,6 +69,7 @@ from litellm.proxy.management_endpoints.internal_user_endpoints import new_user
 from litellm.proxy.management_endpoints.scim.scim_errors import ScimError, ScimRoute, scim_detail_of
 from litellm.proxy.management_endpoints.scim.scim_transformations import (
     ScimTransformations,
+    UsernameFallback,
     stored_username,
     username_fallback,
 )
@@ -110,7 +111,6 @@ from litellm.proxy.utils import (  # noqa: F401  # legacy module exports
     premium_user_check,
 )
 from litellm.repositories.chunked_in import find_many_in
-from litellm.repositories.prisma_protocols import TransactionDatabase
 from litellm.repositories.team_repository import TeamRepository
 from litellm.repositories.user_repository import UserRepository, scim_user_creation
 from litellm.repositories.verification_token_repository import (
@@ -205,6 +205,7 @@ class UserProvisionerHelpers:
         prisma_client: PrismaClient,
         new_user_request: NewUserRequest,
         admin_group: str | None = None,
+        fallback: UsernameFallback | None = None,
     ) -> SCIMUser | None:
         """
         Check if a user with the given email already exists and update them if found.
@@ -227,6 +228,7 @@ class UserProvisionerHelpers:
             prisma_client: Database client
             new_user_request: New user request data
             admin_group: Configured SCIM admin group, or None to leave role untouched
+            fallback: Username source for unlinked profiles, or None for legacy SCIM behavior
 
         Returns:
             SCIMUser if user was updated, None if no existing user found
@@ -256,33 +258,37 @@ class UserProvisionerHelpers:
                 new_user_request.user_id,
             )
 
-        metadata: Final = dict(new_user_request.metadata or {})
-        previous: Final = stored_username(existing_user.metadata)
-        if previous and not stored_username(metadata):
-            metadata["scim_metadata"] = {
-                **(metadata.get("scim_metadata") or {}),
-                "userName": previous,
-                "userNameKey": previous.casefold(),
-            }
-        async with _claim_username(prisma_client, metadata, existing_user) as users:
-            await _handle_team_membership_changes(
-                user_id=existing_user.user_id,
-                existing_teams=existing_user.teams or [],
-                new_teams=new_teams,
-            )
+        supplied: Final[Mapping[str, object] | None] = new_user_request.metadata
+        previous: Final = _saved_username(existing_user) if fallback is not None else None
+        metadata: Final = (
+            _with_username(supplied, previous)
+            if previous and supplied is not None and not stored_username(supplied)
+            else supplied
+        )
 
-            updated_user: Final = await _update_scim_user(
-                users,
-                existing_user,
-                {
-                    "user_email": new_user_request.user_email,
-                    "user_alias": new_user_request.user_alias,
-                    **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
-                },
-                metadata,
-            )
+        await _check_roster_claim(prisma_client, existing_user, new_teams, metadata, fallback)
+        await _handle_team_membership_changes(
+            user_id=existing_user.user_id,
+            existing_teams=existing_user.teams or [],
+            new_teams=new_teams,
+        )
 
-        return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        updated_user: Final = await _update_scim_user(
+            prisma_client,
+            existing_user,
+            existing_user.user_id,
+            fallback,
+            metadata,
+            {
+                "user_email": new_user_request.user_email,
+                "user_alias": new_user_request.user_alias,
+                **({"user_role": new_user_request.user_role} if admin_group is not None else {}),
+            },
+        )
+
+        if fallback is None:
+            return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        return await ScimTransformations.transform_litellm_user_to_scim_user(updated_user, fallback=fallback)
 
 
 class ScimUserData(TypedDict):
@@ -389,10 +395,19 @@ def _extract_scim_user_data(user: SCIMUser) -> ScimUserData:
     }
 
 
-def _scim_username(value: object) -> str:
+def _username_fields(value: object) -> Mapping[str, str]:
     if not isinstance(value, str) or not value.strip() or "\x00" in value:
         raise HTTPException(status_code=400, detail="userName must be a non-empty string.")
-    return value
+    return {"userName": value, "userNameKey": value.casefold()}
+
+
+def _saved_username(user: LiteLLM_UserTable) -> str | None:
+    return stored_username(user.model_dump(include={"metadata"}).get("metadata"))
+
+
+def _with_username(metadata: Mapping[str, object], username: str) -> Mapping[str, object]:
+    names: Final = _json_object_fields(metadata.get("scim_metadata")) or {}
+    return {**metadata, "scim_metadata": {**names, **_username_fields(username)}}
 
 
 def _build_scim_metadata(
@@ -402,16 +417,13 @@ def _build_scim_metadata(
     enterprise: SCIMEnterpriseUser | None = None,
     entitlements: list[SCIMMultiValuedAttribute] | None = None,
     roles: list[SCIMMultiValuedAttribute] | None = None,
-    username: str | None = None,
 ) -> dict[str, object]:
     """Build metadata dictionary with SCIM data."""
     metadata: Final[dict[str, object]] = {
         "scim_metadata": LiteLLM_UserScimMetadata(
             givenName=given_name,
             familyName=family_name,
-            userName=_scim_username(username) if username is not None else None,
-            userNameKey=username.casefold() if username is not None else None,
-        ).model_dump(exclude={"userName", "userNameKey"} if username is None else None)
+        ).model_dump()
     }
 
     if active is not None:
@@ -1818,68 +1830,107 @@ def _username_snapshot(value: str | None) -> Mapping[str, object]:
     return {"metadata": {"path": ["scim_metadata", "userName"], "equals": safe_dumps(value) if value else "AnyNull"}}
 
 
-def _username_filter(value: str, *, claiming: bool = False) -> tuple[Mapping[str, object], str | None]:
-    fallback: Final = username_fallback()
-    # Keep unconfigured legacy lookups exact. Never interpret a literal % or _ as a wildcard.
+def _username_filter(value: str, fallback: UsernameFallback) -> Mapping[str, object]:
     escaped: Final = re.sub(r"([\\%_])", r"\\\1", value)
-    match_value: Final = {"equals": escaped, "mode": "insensitive"} if claiming or fallback else value
-    legacy: Final = (
-        {fallback: match_value} if fallback else {"OR": [{"user_email": match_value}, {"user_id": match_value}]}
-    )
-    folded: Final = {"metadata": {"path": ["scim_metadata", "userNameKey"], "equals": safe_dumps(value.casefold())}}
     return {
-        "OR": [folded, _username_snapshot(value), {"AND": [_username_snapshot(None), legacy]}]
-    }, None if fallback else value
+        "OR": [
+            {"metadata": {"path": ["scim_metadata", "userNameKey"], "equals": safe_dumps(value.casefold())}},
+            _username_snapshot(value),
+            {"AND": [_username_snapshot(None), {fallback: {"equals": escaped, "mode": "insensitive"}}]},
+        ]
+    }
 
 
 @asynccontextmanager
-async def _locked_username_table(prisma_client: PrismaClient, key: str) -> AsyncIterator[_UserTableClient]:
+async def _locked_username_table(prisma_client: PrismaClient, key: str) -> AsyncGenerator[_UserTableClient]:
     # Lock and check in separate statements so a waiter sees the preceding commit.
     async with prisma_client.tx(timeout=ROSTER_TX_TIMEOUT) as tx:
         await tx.query_raw("SELECT pg_advisory_xact_lock(1935894893, hashtext($1)) IS NULL AS locked", key)
-        yield _table(UserRepository(TransactionDatabase(tx)))
+        yield _table(UserRepository(SimpleNamespace(db=tx)))
+
+
+async def _check_username_available(
+    users: _UserTableClient, username: str, fallback: UsernameFallback, user_id: str | None
+) -> None:
+    matches: Final = _username_filter(username, fallback)
+    where: Final = {"AND": [matches, {"NOT": {"user_id": user_id}}]} if user_id is not None else matches
+    if await users.find_many(where=where, take=1):
+        raise HTTPException(status_code=409, detail="SCIM userName is already in use.")
+
+
+async def _check_roster_claim(
+    prisma_client: PrismaClient,
+    existing: LiteLLM_UserTable,
+    teams: Sequence[str],
+    metadata: Mapping[str, object] | None,
+    fallback: UsernameFallback | None,
+    email: str | None = None,
+) -> None:
+    if fallback is None or set(existing.teams or []) == set(teams or []):
+        return
+    username: Final = stored_username(metadata) or (email if fallback == "user_email" else None)
+    if username and username != _saved_username(existing):
+        await _check_username_available(_table(UserRepository(prisma_client)), username, fallback, existing.user_id)
 
 
 @asynccontextmanager
 async def _claim_username(
-    prisma_client: PrismaClient, metadata: Mapping[str, object], existing: LiteLLM_UserTable | None = None
-) -> AsyncIterator[_UserTableClient]:
-    username: Final = stored_username(metadata)
-    user_id: Final = existing.user_id if existing is not None else None
-    if not username or (existing is not None and username == stored_username(existing.metadata)):
+    prisma_client: PrismaClient,
+    username: str | None,
+    fallback: UsernameFallback,
+    user_id: str | None = None,
+) -> AsyncGenerator[_UserTableClient]:
+    if not username:
         yield _table(UserRepository(prisma_client))
         return
     async with _locked_username_table(prisma_client, username.casefold()) as users:
-        matches: Final = _username_filter(username, claiming=True)[0]
-        where: Final = {"AND": [matches, {"NOT": {"user_id": user_id}}]} if user_id is not None else matches
-        if await users.find_many(where=where, take=1):
-            raise HTTPException(status_code=409, detail="SCIM userName is already in use.")
+        await _check_username_available(users, username, fallback, user_id)
         yield users
 
 
-async def _update_scim_user(
-    users: _UserTableClient,
-    existing_user: LiteLLM_UserTable,
-    data: Mapping[str, object],
-    metadata: Mapping[str, object],
-) -> LiteLLM_UserTable:
-    previous: Final = stored_username(existing_user.metadata)
-    # A concurrent rename must invalidate even a write that omitted userName.
-    updated: Final = await users.update(
-        where={"user_id": existing_user.user_id, **_username_snapshot(previous)},
-        data={**data, "metadata": safe_dumps(metadata)},
-    )
+def _require_updated_user(updated: LiteLLM_UserTable | None) -> LiteLLM_UserTable:
     if updated is None:
         raise HTTPException(status_code=409, detail="SCIM user changed during update. Read it again and retry.")
     return updated
 
 
-def _user_filter_conditions(scim_filter: str | None) -> tuple[Mapping[str, object], str | None]:
+async def _update_scim_user(
+    prisma_client: PrismaClient,
+    existing: LiteLLM_UserTable,
+    user_id: str,
+    fallback: UsernameFallback | None,
+    metadata: Mapping[str, object] | None,
+    data: Mapping[str, object],
+) -> LiteLLM_UserTable:
+    values: Final = {**data, "metadata": safe_dumps(metadata)}
+    if fallback is None:
+        return await _table(UserRepository(prisma_client)).update(where={"user_id": user_id}, data=values)
+
+    previous: Final = _saved_username(existing)
+    email: Final = data.get("user_email")
+    new_email: Final = (
+        email if fallback == "user_email" and isinstance(email, str) and email != existing.user_email else None
+    )
+    username: Final = stored_username(metadata) or new_email
+    # Only the user write may hold a connection. Team sync and role lookups use their own.
+    async with _claim_username(prisma_client, username if username != previous else None, fallback, user_id) as users:
+        updated: Final = await users.update(
+            where={"user_id": user_id, **_username_snapshot(previous)},
+            data=values,
+        )
+        return _require_updated_user(updated)
+
+
+def _user_filter_conditions(
+    scim_filter: str | None, fallback: UsernameFallback | None = None
+) -> tuple[Mapping[str, object], str | None]:
     if scim_filter is None or not scim_filter.strip():
         return {}, None
     match _parse_scim_eq_filter(scim_filter):
+        case ("username", value) if fallback is not None:
+            return _username_filter(value, fallback), None
         case ("username", value):
-            return _username_filter(value)
+            return {"OR": [{"user_email": value}, {"user_id": value}]}, value
         case ("emails.value", value):
             return {"user_email": value}, None
         case _:
@@ -1912,7 +1963,8 @@ async def get_users(
         count,
         filter,
     )
-    where_conditions, matched_user_name = _user_filter_conditions(filter)
+    fallback: Final = username_fallback()
+    where_conditions, matched_user_name = _user_filter_conditions(filter, fallback)
     try:
         prisma_client: Final = await _get_prisma_client_or_raise_exception()
 
@@ -1931,11 +1983,9 @@ async def get_users(
         # Convert to SCIM format
         scim_users: Final[list[SCIMUser]] = []
         for user in users:
-            scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user)
+            scim_user = await ScimTransformations.transform_litellm_user_to_scim_user(user=user, fallback=fallback)
             scim_users.append(
-                scim_user
-                if rewrite_user_name is None or stored_username(user.metadata)
-                else scim_user.model_copy(update={"userName": rewrite_user_name})
+                scim_user if rewrite_user_name is None else scim_user.model_copy(update={"userName": rewrite_user_name})
             )
 
         return SCIMListResponse(
@@ -1966,7 +2016,9 @@ async def get_user(
         user: Final = await _check_user_exists(user_id)
 
         # Convert to SCIM format
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            user, fallback=username_fallback()
+        )
         return scim_user
 
     except Exception as e:
@@ -2003,13 +2055,19 @@ async def create_user(
 
         # Create user in database
         user_id: Final = user.userName or str(uuid.uuid4())
-        metadata: Final = _build_scim_metadata(
+        profile: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
-            username=user.userName,
+        )
+
+        fallback: Final = username_fallback()
+        metadata: Final = (
+            dict(_with_username(profile, user.userName))
+            if fallback is not None and user.userName is not None
+            else profile
         )
 
         default_role: Final = _default_scim_user_role()
@@ -2031,19 +2089,26 @@ async def create_user(
             prisma_client=prisma_client,
             new_user_request=new_user_request,
             admin_group=admin_group,
+            fallback=fallback,
         )
-
         if existing_user_scim:
             return existing_user_scim
 
-        # Keep the existing creation path (including license and budget checks).
-        with scim_user_creation(user_id, partial(_claim_username, prisma_client, metadata)):
+        username: Final = user.userName or (user_data["user_email"] if fallback == "user_email" else None)
+        creation: Final = (
+            scim_user_creation(user_id, partial(_claim_username, prisma_client, username, fallback))
+            if fallback is not None and username
+            else nullcontext()
+        )
+        with creation:
             created_user: Final = await new_user(
                 data=new_user_request,
                 user_api_key_dict=UserAPIKeyAuth(user_role=LitellmUserRoles.PROXY_ADMIN),
             )
 
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(user=created_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            user=created_user, fallback=fallback
+        )
         return scim_user
     except HTTPException as e:  # allow exceptions like SCIMUserAlreadyExists to be raised
         raise e
@@ -2086,14 +2151,21 @@ async def update_user(
         client_set_active: Final = "active" in user.model_fields_set
         scim_active_for_metadata: Final = user_data["active"] if client_set_active else prev_active
 
-        metadata: Final = _build_scim_metadata(
+        profile: Final = _build_scim_metadata(
             user_data["given_name"],
             user_data["family_name"],
             scim_active_for_metadata,
             enterprise=user_data["enterprise"],
             entitlements=user_data["entitlements"],
             roles=user_data["roles"],
-            username=user.userName if user.userName is not None else stored_username(existing_user.metadata),
+        )
+
+        fallback: Final = username_fallback()
+        username: Final = (
+            _saved_username(existing_user) if fallback is not None and user.userName is None else user.userName
+        )
+        metadata: Final = (
+            _with_username(profile, username) if fallback is not None and username is not None else profile
         )
 
         # SCIM User.groups is readOnly (RFC 7643 4.1.2): IdPs sync membership via /Groups and send
@@ -2103,27 +2175,31 @@ async def update_user(
             if user_data["teams"]
             else existing_user.teams
         )
+        await _check_roster_claim(
+            prisma_client, existing_user, target_teams, metadata, fallback, user_data["user_email"]
+        )
+        await _sync_requested_teams(
+            prisma_client=prisma_client,
+            user_id=user_id,
+            record_teams=existing_user.teams,
+            requested_teams=target_teams,
+        )
+
+        update_data: Final = {
+            "user_email": user_data["user_email"],
+            "user_alias": user_data["user_alias"],
+            "sso_user_id": user_data["sso_user_id"],
+        }
+
         admin_group: Final = await _get_scim_admin_group()
-        async with _claim_username(prisma_client, metadata, existing_user) as users:
-            await _sync_requested_teams(
-                prisma_client=prisma_client,
-                user_id=user_id,
-                record_teams=existing_user.teams,
-                requested_teams=target_teams,
+        if admin_group is not None and user_data["teams"]:
+            update_data["user_role"] = _resolve_scim_user_role(
+                user.groups or [], admin_group, _default_scim_user_role()
             )
 
-            update_data: Final = {
-                "user_email": user_data["user_email"],
-                "user_alias": user_data["user_alias"],
-                "sso_user_id": user_data["sso_user_id"],
-            }
-
-            if admin_group is not None and user_data["teams"]:
-                update_data["user_role"] = _resolve_scim_user_role(
-                    user.groups or [], admin_group, _default_scim_user_role()
-                )
-
-            updated_user: Final = await _update_scim_user(users, existing_user, update_data, metadata)
+        updated_user: Final = await _update_scim_user(
+            prisma_client, existing_user, user_id, fallback, metadata, update_data
+        )
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
@@ -2134,7 +2210,9 @@ async def update_user(
                 await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
         # Convert back to SCIM format
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            updated_user, fallback=fallback
+        )
 
         return scim_user
 
@@ -2690,6 +2768,7 @@ def _handle_generic_metadata(path: str, op_type: str, value: object, metadata: d
 def _apply_patch_ops(
     existing_user: LiteLLM_UserTable,
     patch_ops: SCIMPatchOp,
+    fallback: UsernameFallback | None = None,
 ) -> tuple[dict[str, object], tuple[str, ...]]:
     """Apply patch operations and return update data and the final teams in order."""
     update_data: Final[dict[str, object]] = {}
@@ -2728,8 +2807,8 @@ def _apply_patch_ops(
                     _handle_displayname_update(op_type, val, update_data)
                 elif key_lower == "externalid":
                     _handle_externalid_update(op_type, val, update_data)
-                elif key_lower == "username":
-                    scim_metadata["userName"] = _scim_username(None if op_type == "remove" else val)
+                elif key_lower == "username" and fallback is not None:
+                    scim_metadata.update(_username_fields(None if op_type == "remove" else val))
                 elif key_lower in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
                     _handle_multi_valued_attribute_update(key_lower, op_type, val, metadata)
                 elif key_lower == "name" and isinstance(val, dict):
@@ -2750,8 +2829,8 @@ def _apply_patch_ops(
             _handle_externalid_update(op_type, value, update_data)
         elif path == "active":
             _handle_active_update(op_type, value, metadata)
-        elif path == "username":
-            scim_metadata["userName"] = _scim_username(None if op_type == "remove" else value)
+        elif path == "username" and fallback is not None:
+            scim_metadata.update(_username_fields(None if op_type == "remove" else value))
         elif path in ("name.givenname", "name.familyname"):
             _handle_name_update(path, op_type, value, scim_metadata)
         elif _multi_valued_attribute_base(path) in SCIM_MULTI_VALUED_ATTRIBUTE_METADATA_KEYS:
@@ -2761,8 +2840,6 @@ def _apply_patch_ops(
         else:
             _handle_generic_metadata(path, op_type, value, metadata)
 
-    if username := stored_username({"scim_metadata": scim_metadata}):
-        scim_metadata["userNameKey"] = username.casefold()
     record_teams: Final = tuple(existing_user.teams or [])
     group_ops: Final = tuple(op for op in patch_ops.Operations if _is_group_path(op.path))
     final_teams: Final = _keep_record_team_order(
@@ -2949,31 +3026,35 @@ async def patch_user(
 
         prev_active: Final = _user_scim_active(existing_user)
 
+        fallback: Final = username_fallback()
         update_data, final_teams = _apply_patch_ops(
             existing_user=existing_user,
             patch_ops=patch_ops,
+            fallback=fallback,
         )
 
         patched_metadata: Final = _JSON_OBJECT_ADAPTER.validate_python(update_data.pop("metadata"))
         new_active: Final = _scim_active_value(patched_metadata)
 
+        await _check_roster_claim(prisma_client, existing_user, final_teams, patched_metadata, fallback)
+        synced_teams: Final = await _sync_requested_teams(
+            prisma_client=prisma_client,
+            user_id=user_id,
+            record_teams=existing_user.teams or [],
+            requested_teams=final_teams,
+        )
+
         admin_group: Final = await _get_scim_admin_group()
-        async with _claim_username(prisma_client, patched_metadata, existing_user) as users:
-            synced_teams: Final = await _sync_requested_teams(
-                prisma_client=prisma_client,
-                user_id=user_id,
-                record_teams=existing_user.teams or [],
-                requested_teams=final_teams,
+        if admin_group is not None:
+            update_data["user_role"] = _resolve_scim_user_role(
+                await _scim_groups_from_team_ids(prisma_client, list(synced_teams)),
+                admin_group,
+                _default_scim_user_role(),
             )
 
-            if admin_group is not None:
-                update_data["user_role"] = _resolve_scim_user_role(
-                    await _scim_groups_from_team_ids(prisma_client, list(synced_teams)),
-                    admin_group,
-                    _default_scim_user_role(),
-                )
-
-            updated_user: Final = await _update_scim_user(users, existing_user, update_data, patched_metadata)
+        updated_user: Final = await _update_scim_user(
+            prisma_client, existing_user, user_id, fallback, patched_metadata, update_data
+        )
         from litellm.proxy.proxy_server import user_api_key_cache
 
         await evict_and_broadcast(cache_keys=(user_id,), user_api_key_cache=user_api_key_cache)
@@ -2981,7 +3062,9 @@ async def patch_user(
         if new_active is not None and new_active != (True if prev_active is None else prev_active):
             await _set_user_keys_blocked(user_id=user_id, blocked=not new_active)
 
-        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(updated_user)
+        scim_user: Final = await ScimTransformations.transform_litellm_user_to_scim_user(
+            updated_user, fallback=fallback
+        )
 
         return scim_user
 
